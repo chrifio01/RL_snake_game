@@ -159,9 +159,14 @@ hand-crafted relative features, at the cost of an $O(N^4)$ state space.
 \paragraph{Agent.} I use tabular Q-learning with $\varepsilon$-greedy
 exploration and one-step TD updates. Learning rate $\alpha=0.3$, discount
 factor $\gamma=0.9$, linear $\varepsilon$ decay from 1.0 to 0.05 over
-500{,}000 episodes, episode step cap of 300. All hyperparameters are fixed
-identically across encodings. Experiments are repeated for three seeds
-($\{42, 987, 678430\}$).
+500{,}000 episodes, and an episode step cap of 300. All Q-values are
+initialized to zero. Since exploration is explicitly induced by the
+$\varepsilon$-greedy policy, optimistic initialization is unnecessary and would
+introduce an additional source of bias when comparing state encodings. Zero
+initialization also facilitates the analysis of Q-table coverage, allowing the
+effects of exploration to be evaluated independently of initialization
+strategies. All hyperparameters are fixed identically across encodings.
+Experiments are repeated for three seeds ($\{42, 987, 678430\}$).
 
 \paragraph{Evaluation.} Two evaluation protocols are used.
 \textbf{Continuous evaluation} is run once at the end of training: each agent

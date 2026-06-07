@@ -1,0 +1,333 @@
+\documentclass{article}
+
+\usepackage[final]{neurips_2025}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{amsmath}
+\usepackage{graphicx}
+
+\title{Solving Snake with Tabular Reinforcement Learning:\\How State Encoding Shapes Agent Behavior}
+
+\author{
+  Christian Joseph Fiore \\
+  Alma Mater Studiorum - University of Bologna \\
+  \texttt{christian.fiore@studio.unibo.it}
+}
+
+\begin{document}
+
+\maketitle
+
+% -----------------------------------------------------------------------
+\begin{abstract}
+I study how state representation affects tabular Q-learning agents in a custom
+Snake environment formalized as an episodic MDP on a $7{\times}7$ grid.
+Three encodings are compared under identical reward, grid size, and training
+budget: \textbf{E1}, distance-to-nearest-obstacle in four directions with
+relative apple displacement; \textbf{E2}, binarized immediate-danger flags with
+the same apple signal; and \textbf{E3}, absolute head and apple coordinates
+with immediate-danger flags.
+E1 achieves the highest mean apples (5.03) and exhibits emergent obstacle-aware
+slalom behavior, while E2 performs worst (3.65 apples) due to its lack of
+lookahead. Surprisingly, E3 (4.88 apples) nearly matches E1 despite requiring
+the agent to infer directional geometry from raw coordinates.
+Within the 500{,}000-episode budget, the performance gap between encodings is
+modest; Q-table coverage analysis suggests E1's large state space ($>$1.6M
+states, only 4\% visited) has substantial room to improve with further training,
+whereas E2 is already approaching saturation. No encoding achieves grid
+completion, confirming the limits of tabular methods for long-horizon
+body-avoidance planning.
+\end{abstract}
+
+% -----------------------------------------------------------------------
+\section{Introduction}
+
+In tabular reinforcement learning, the state encoding is a critical design
+choice: it determines the number of entries in the value table, the
+generalization structure available to the agent, and the information accessible
+at each decision step. Snake is a useful testbed for studying this choice
+because its difficulty grows organically with the agent's own actions (body
+length increases over time), credit assignment is non-trivial, and the optimal
+policy requires implicit spatial awareness of a variable-length structure --- all
+without any complex physics.
+
+I conduct a controlled experiment on a $7{\times}7$ Snake grid, training a
+Q-learning agent under three qualitatively different state encodings while
+holding the reward function, grid size, and training budget fixed. My
+contributions are: (i) a custom Snake MDP with an episodic structure that makes
+credit assignment tractable for tabular agents; (ii) three encodings spanning
+$O(N^2)$ to $O(N^6)$ state-space complexity with a theoretical complexity
+analysis; and (iii) an empirical comparison isolating encoding as the
+independent variable, with findings on sample efficiency, failure modes, and
+Q-table coverage. Tabular Q-learning \cite{watkins1992} provides convergence
+guarantees but scales poorly with state-space size, motivating deep RL
+approaches such as DQN \cite{mnih2015} that learn representations directly from
+raw inputs. My work occupies the space between these regimes, making the effect
+of representation design explicit and legible.
+
+% -----------------------------------------------------------------------
+\section{Environment Design}
+\label{sec:env}
+
+\paragraph{MDP formulation.}
+I formalize Snake as a discrete-time MDP
+$\langle \mathcal{S}, \mathcal{A}, \mathcal{T}, \mathcal{R}, \gamma \rangle$
+on an $N{\times}N$ grid. The snake starts at body length 1 and grows by one
+block per apple consumed. The game ends in failure on wall or self-collision,
+and in success when all $N^2$ cells are filled. The action set is
+$\mathcal{A} = \{\text{Up},\text{Down},\text{Left},\text{Right}\}$; moving
+in the exact opposite of the current heading is treated as a no-op. Movement is
+deterministic; stochasticity arises only from uniform random apple placement
+after each consumption. Apples are generated exclusively in empty cells, i.e.,
+positions not occupied by the snake's body. Consequently, an apple cannot
+reappear at the location of the previously consumed apple unless that cell later
+becomes free. The environment is fully observable and Markovian by
+construction: no history is needed to act optimally.
+
+\paragraph{Episodic structure and reward.}
+Each episode corresponds to navigating from the current configuration to the next apple. This shortens the effective horizon, making credit assignment tractable without eligibility traces, and produces a natural curriculum: early episodes are short (sparse body, open grid) while late episodes are harder (dense body, fewer free paths). The reward is $+1$ for eating an apple, $-1$ for dying, and $-0.01$ per non-terminal step. The per-step penalty is a strategic design choice intended to discourage looping behavior and accelerate training convergence. Since the environment imposes no time limit, an agent could otherwise spend arbitrarily many steps avoiding risk without making progress toward the apple. The small negative reward therefore encourages efficient navigation while preserving the primary objective of survival and apple collection.
+
+\paragraph{Training initialization.}
+To ensure uniform coverage of body-length configurations throughout training,
+each episode initializes the snake's length uniformly from $\{1,\ldots,N^2-1\}$
+via a self-avoiding random walk from a random head position. Figure~\ref{fig:body_dist}
+shows the resulting body-length distribution: it achieves 91.8\% of maximum
+entropy relative to the uniform target (dashed line), with the three seeds
+overlapping perfectly. Apple and snake head positions reach 99.9\% and
+100.0\% spatial entropy respectively, and pairwise JS divergences between seeds
+are on the order of $10^{-5}$, confirming statistically equivalent training
+distributions across all runs.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{body_length_distribution.png}
+  \caption{Body-length distribution across training seeds. The dashed line marks
+  the uniform target. Underrepresentation of very long bodies ($>$30) is an
+  inherent consequence of the difficulty of generating valid self-avoiding walks
+  at high fill ratios.}
+  \label{fig:body_dist}
+\end{figure}
+
+\subsection{State Encodings}
+
+Table~\ref{tab:encodings} summarizes the three encodings and their state-space
+sizes on a $7{\times}7$ grid.
+
+\begin{table}[h]
+  \caption{State encoding summary. Concrete sizes are for $N=7$.}
+  \label{tab:encodings}
+  \centering
+  \begin{tabular}{lllll}
+    \toprule
+    Encoding & Danger signal & Apple signal & Complexity & \# States \\
+    \midrule
+    E1 (distance) & Distance in pixels ($\times$4 dirs) & $\Delta x,\Delta y$ + heading & $O(N^6)$ & 1{,}623{,}076 \\
+    E2 (boolean)  & Immediate flag ($\times$4 dirs)     & $\Delta x,\Delta y$ + heading & $O(N^2)$ & 10{,}816 \\
+    E3 (hybrid)   & Immediate flag ($\times$4 dirs)     & Absolute head + apple pos      & $O(N^4)$ & 153{,}664 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{E1} encodes the pixel distance to the nearest obstacle in each of the
+four cardinal directions $\mathbf{d}\in\{1,\ldots,N-1\}^4$, the signed
+displacement to the apple $(\Delta x,\Delta y)\in[-(N-1),N-1]^2$, and a
+one-hot heading $\mathbf{h}\in\{0,1\}^4$. This is the only encoding with
+genuine lookahead: the danger signal reflects obstacles multiple cells away.
+
+\textbf{E2} replaces distances with single-bit immediate-danger flags (obstacle
+at distance 1), keeping $(\Delta x,\Delta y,\mathbf{h})$ unchanged. The compact
+state space is fully explored faster but the agent loses all information about
+distant obstacles, which is expected to hurt in late-game configurations.
+
+\textbf{E3} keeps the four immediate-danger booleans but replaces the relative
+apple displacement with absolute coordinates for both head $(x_h,y_h)$ and
+apple $(x_a,y_a)$, each in $\{0,\ldots,N-1\}^2$. This tests whether the agent
+can learn to infer directional geometry from raw coordinates without
+hand-crafted relative features, at the cost of an $O(N^4)$ state space.
+
+% -----------------------------------------------------------------------
+\section{Experimental Setup}
+\label{sec:experiments}
+
+\paragraph{Agent.} I use tabular Q-learning with $\varepsilon$-greedy
+exploration and one-step TD updates. Learning rate $\alpha=0.3$, discount
+factor $\gamma=0.9$, linear $\varepsilon$ decay from 1.0 to 0.05 over
+500{,}000 episodes, episode step cap of 300. All hyperparameters are fixed
+identically across encodings. Experiments are repeated for three seeds
+($\{42, 987, 678430\}$).
+
+\paragraph{Evaluation.} Two evaluation protocols are used.
+\textbf{Continuous evaluation} is run once at the end of training: each agent
+is assessed over 2{,}000 continuous games (play until death or grid completion)
+across the three training seeds, using an evaluation seed offset from the
+training seed (concretely, $\text{seed} + 100{,}000$) to ensure the initial
+states are independent from those seen during training. This produces the
+per-encoding results in Figure~\ref{fig:eval}.
+\textbf{Dual-mode evaluation} is performed once after training concludes, using
+a fixed held-out seed (999, separate from all training seeds) over
+$N_{\text{eval}}=20$ games. Its purpose is to compare agent behavior under two
+modes run from the same initial state: an \emph{episodic} mode, where the
+episode terminates upon reaching or failing to reach the next apple, and a
+\emph{continuous} mode, where the agent plays until death or grid completion.
+This separation isolates per-step navigation quality (episodic) from
+long-horizon survival (continuous); the resulting summary statistics are
+reported in Table~\ref{tab:results}.
+Q-table coverage (fraction of theoretical states visited at least once) is
+tracked throughout training.
+
+
+% -----------------------------------------------------------------------
+\section{Results}
+\label{sec:results}
+
+\subsection{Training Dynamics}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{training_metrics.png}
+  \caption{Training metrics (mean $\pm$ std over 3 seeds). \textbf{Top-left}:
+  rolling success rate. \textbf{Top-right}: mean episode length.
+  \textbf{Bottom-left}: Q-table coverage. \textbf{Bottom-right}: wall-clock
+  time per 1{,}000 episodes.}
+  \label{fig:training}
+\end{figure}
+
+The rolling success rate curves (Figure~\ref{fig:training}, top-left) are
+strikingly similar across all three encodings: all start near 5\% and rise in
+concert to approximately 67\% by episode 500{,}000, with overlapping confidence
+intervals throughout. Within the given training budget, \emph{learning speed as
+measured by success rate is largely insensitive to encoding choice}.
+
+The most striking difference is in \textbf{Q-table coverage}
+(Figure~\ref{fig:training}, bottom-left). E2 saturates near 57\% of its
+10{,}816 theoretical states; E3 reaches $\approx$36\% of 153{,}664 states;
+E1 covers only $\approx$4\% of its 1{,}623{,}076 states. This low ratio for
+E1 is not a failure: it reflects a vast state space that continues accumulating
+new visits late in training, whereas E2 is already approaching saturation. E1
+therefore has substantially more room to improve with additional training budget.
+The wall-clock panel confirms that E1 incurs higher per-episode cost due to its
+more complex state construction and larger Q-table.
+
+\subsection{Evaluation Results}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{evaluation_metrics.png}
+  \caption{Evaluation metrics over 2{,}000 rollouts per seed (error bars: std
+  across 3 seeds).}
+  \label{fig:eval}
+\end{figure}
+
+\begin{table}[h]
+  \caption{Evaluation summary (mean $\pm$ std over 3 seeds, 2{,}000 rollouts
+  each). Wall\% and Self\% are death-cause fractions.}
+  \label{tab:results}
+  \centering
+  \begin{tabular}{lccccc}
+    \toprule
+    Encoding & Apples & Max & Ep.\ Success & Wall\% & Self\% \\
+    \midrule
+    E1 (distance) & $5.03 \pm 1.20$ & 24 & 63.3\% & 35.0\% & 65.0\% \\
+    E2 (boolean)  & $3.65 \pm 0.64$ & 19 & 58.3\% & 25.4\% & 74.6\% \\
+    E3 (hybrid)   & $4.88 \pm 0.72$ & 24 & 65.0\% & 23.3\% & 76.7\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Mean apples and return.}
+E1 achieves the highest mean apples (5.03), followed closely by E3 (4.88), with
+E2 trailing at 3.65 (Table~\ref{tab:results}, Figure~\ref{fig:eval}). The gap
+between E1 and E2 ($+1.38$ apples, $+37.8\%$ relative) is meaningful; the gap
+between E1 and E3 is modest ($+0.15$ apples). No encoding achieves grid
+completion (0\% completion rate).
+
+\paragraph{Episode success rate.}
+E3 achieves the highest per-episode success rate (65.0\%), marginally above E1
+(63.3\%) and E2 (58.3\%). This inversion --- E3 outperforming E1 on episode
+success despite lower mean apples --- suggests E3's agent is more cautious
+per step but accumulates fewer apples overall before dying, consistent with a
+lower-variance but shorter survival trajectory. Crucially, E1's higher mean
+apples despite a slightly lower per-episode success rate is a signature of
+long-term strategic planning: the agent accepts more risk within individual
+episodes in exchange for preserving navigable paths across future ones. This
+property is particularly valuable in the context of my episodic environment
+design, which inherently fragments the game into independent sub-goals and
+thereby reduces the agent's natural incentive for global planning. E1's
+distance-based encoding partially compensates for this structural limitation,
+recovering some of the strategic depth that a continuous game formulation would
+otherwise provide organically.
+
+\paragraph{Death cause distribution.}
+E1 shows a more balanced wall/self-collision split (35\%/65\%), while E2 and E3
+exhibit substantially higher self-collision rates (74.6\% and 76.7\%). This
+directly reflects E1's distance-based danger signal: the agent detects walls
+and body segments several cells ahead and steers away early. E2 and E3, relying
+on immediate-danger flags only, cannot anticipate obstacles beyond the adjacent
+cell and consequently fail more often in late-game tight configurations.
+
+% -----------------------------------------------------------------------
+\section{Discussion and Conclusion}
+\label{sec:discussion}
+
+E1 performs best overall, confirming that richer danger signals enable more
+effective navigation. Qualitative inspection of E1 trajectories reveals emergent
+slalom behavior --- threading between body segments in a pattern consistent with
+obstacle-aware path selection --- not observed in E2 or E3. However, the gap
+is narrower than expected after 500{,}000 episodes, which I attribute to E1's
+low Q-table coverage ($\approx$4\%): the agent generalizes implicitly from a
+sparse set of visited states and has not yet been trained near its potential.
+The current comparison is effectively between an E1 agent still in rapid
+learning and E2/E3 agents approaching saturation. I expect E1 to pull
+significantly further ahead with a larger training budget.
+
+E2's compact state space ($O(N^2)$) is explored faster, but its performance
+ceiling is lower: binarizing danger to a single bit discards all lookahead
+information, leading to the highest self-collision rate (74.6\%) and the worst
+mean apples. E3 is the most surprising result: despite requiring the agent to
+infer directional geometry from raw coordinates without hand-crafted relative
+features, it nearly matches E1. This suggests that tabular agents can learn an
+implicit relative representation from absolute positions given sufficient
+training. E3's high self-collision rate (76.7\%), however, is not a consequence
+of this harder inference task: like E2, it shares the same binarized
+immediate-danger signal, and it is precisely this lossy compression --- not the
+raw coordinate representation --- that prevents the agent from anticipating
+body segments beyond the adjacent cell.
+
+All three encodings share a fundamental limitation: none captures full body
+shape. The immediate-danger booleans in E2 and E3, and even the distance signals
+in E1, are lossy compressions that discard body geometry beyond a few adjacent
+cells. The 0\% game-completion rate across all encodings on a $7{\times}7$ grid
+confirms that tabular agents, regardless of encoding, lack the global path
+planning capacity required to fill the grid. Future work should extend to DQN
+agents with convolutional feature extraction over a raw grid input, enabling
+full body-shape encoding, and to a continuous (non-episodic) game formulation
+with a per-game reward of $+1$ per apple and $-N^2$ for death, which would
+incentivize strategic long-horizon planning that the episodic design inherently
+cannot support.
+
+
+% -----------------------------------------------------------------------
+\section*{References}
+
+\begin{thebibliography}{9}
+
+\bibitem{watkins1992}
+Watkins, C.J.C.H. and Dayan, P.
+Q-learning.
+{\it Machine Learning}, 8(3--4):279--292, 1992.
+
+\bibitem{mnih2015}
+Mnih, V., Kavukcuoglu, K., Silver, D., et al.
+Human-level control through deep reinforcement learning.
+{\it Nature}, 518:529--533, 2015.
+
+\end{thebibliography}
+
+\end{document}
